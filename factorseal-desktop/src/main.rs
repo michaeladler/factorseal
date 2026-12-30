@@ -33,7 +33,7 @@ use std::borrow::Cow;
 use std::path::PathBuf;
 
 #[cfg(not(target_family = "wasm"))]
-use clap::Parser;
+use clap::{CommandFactory as _, FromArgMatches as _, Parser, parser::ValueSource};
 use gpui::{AssetSource, SharedString};
 
 #[cfg(not(target_family = "wasm"))]
@@ -334,6 +334,48 @@ struct Args {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn lease_seconds(saved: u64, persisted: bool, launch: Option<u64>, explicit: bool) -> u64 {
+    if explicit || !persisted {
+        launch.unwrap_or(saved)
+    } else {
+        saved
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[allow(clippy::too_many_arguments)]
+fn lease_policy(
+    saved_idle_seconds: u64,
+    saved_maximum_seconds: u64,
+    persisted_idle_seconds: bool,
+    persisted_maximum_seconds: bool,
+    launch_idle_seconds: Option<u64>,
+    explicit_idle_seconds: bool,
+    launch_maximum_seconds: Option<u64>,
+    explicit_maximum_seconds: bool,
+) -> Result<runtime::LeasePolicy, String> {
+    let idle_seconds = lease_seconds(
+        saved_idle_seconds,
+        persisted_idle_seconds,
+        launch_idle_seconds,
+        explicit_idle_seconds,
+    );
+    let maximum_seconds = lease_seconds(
+        saved_maximum_seconds,
+        persisted_maximum_seconds,
+        launch_maximum_seconds,
+        explicit_maximum_seconds,
+    );
+    match runtime::lease_policy(idle_seconds, maximum_seconds) {
+        Ok(lease) => Ok(lease),
+        Err(_) if !explicit_idle_seconds && !explicit_maximum_seconds => {
+            runtime::lease_policy(saved_idle_seconds, saved_maximum_seconds)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn main() {
     if let Err(error) = factorseal::diagnostics::initialize("desktop") {
         eprintln!("factorseal-desktop: diagnostics unavailable: {error}");
@@ -353,25 +395,33 @@ fn main() {
         }
     }
 
-    let args = Args::parse();
+    let matches = Args::command().get_matches();
+    let args = Args::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     let root = runtime::explicit_or_default_root(args.root.as_deref()).unwrap_or_else(|error| {
         eprintln!("factorseal-desktop: {error}");
         factorseal::diagnostics::finish(false);
         std::process::exit(1);
     });
-    let saved = settings::path()
+    let loaded = settings::path()
         .map_or_else(
-            || Ok(settings::DesktopSettings::default()),
-            |path| settings::load(&path),
+            || Ok(settings::LoadedSettings::default()),
+            |path| settings::load_with_persistence(&path),
         )
         .unwrap_or_else(|error| {
             factorseal::diagnostics::event("desktop", "load_settings", "error");
             eprintln!("could not read desktop settings: {error:#}");
-            settings::DesktopSettings::default()
+            settings::LoadedSettings::default()
         });
-    let lease = runtime::lease_policy(
-        args.idle_seconds.unwrap_or(saved.idle_seconds),
-        args.maximum_seconds.unwrap_or(saved.maximum_seconds),
+    let saved = loaded.settings;
+    let lease = lease_policy(
+        saved.idle_seconds,
+        saved.maximum_seconds,
+        loaded.persisted_idle_seconds,
+        loaded.persisted_maximum_seconds,
+        args.idle_seconds,
+        matches.value_source("idle_seconds") == Some(ValueSource::CommandLine),
+        args.maximum_seconds,
+        matches.value_source("maximum_seconds") == Some(ValueSource::CommandLine),
     )
     .unwrap_or_else(|error| {
         eprintln!("factorseal-desktop: {error}");
@@ -601,6 +651,36 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|path| path.starts_with("icons/"))
+        );
+    }
+
+    #[test]
+    fn persisted_lease_wins_over_environment_but_not_explicit_flags() {
+        assert_eq!(super::lease_seconds(300, true, Some(60), false), 300);
+        assert_eq!(super::lease_seconds(300, true, Some(60), true), 60);
+        assert_eq!(super::lease_seconds(300, false, Some(60), false), 60);
+        assert_eq!(super::lease_seconds(300, false, None, false), 300);
+        assert_eq!(super::lease_seconds(300, true, None, false), 300);
+    }
+
+    #[test]
+    fn mixed_partial_lease_falls_back_to_saved_policy() {
+        let lease = super::lease_policy(36000, 43200, true, false, None, false, Some(28800), false)
+            .unwrap();
+        assert_eq!(lease.idle_timeout.as_secs(), 36000);
+        assert_eq!(lease.maximum_lifetime.as_secs(), 43200);
+        assert!(
+            super::lease_policy(
+                36000,
+                43200,
+                true,
+                false,
+                Some(36000),
+                true,
+                Some(28800),
+                false
+            )
+            .is_err()
         );
     }
 

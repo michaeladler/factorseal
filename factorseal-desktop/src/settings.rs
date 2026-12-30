@@ -144,8 +144,17 @@ pub(crate) fn path() -> Option<PathBuf> {
         .map(|dirs| dirs.config_dir().join("preferences.json"))
 }
 
-fn lenient(contents: &[u8]) -> Result<DesktopSettings> {
+#[derive(Default)]
+pub(crate) struct LoadedSettings {
+    pub(crate) settings: DesktopSettings,
+    pub(crate) persisted_idle_seconds: bool,
+    pub(crate) persisted_maximum_seconds: bool,
+}
+
+fn lenient(contents: &[u8]) -> Result<LoadedSettings> {
     let stored: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(contents)?;
+    let mut persisted_idle_seconds = false;
+    let mut persisted_maximum_seconds = false;
     let mut settings = DesktopSettings::default();
     for _ in 0..2 {
         for (key, value) in &stored {
@@ -157,14 +166,23 @@ fn lenient(contents: &[u8]) -> Result<DesktopSettings> {
                 serde_json::from_value::<DesktopSettings>(serde_json::Value::Object(candidate))
                 && next.validate().is_ok()
             {
+                match key.as_str() {
+                    "idle_seconds" => persisted_idle_seconds = true,
+                    "maximum_seconds" => persisted_maximum_seconds = true,
+                    _ => {}
+                }
                 settings = next;
             }
         }
     }
-    Ok(settings)
+    Ok(LoadedSettings {
+        settings,
+        persisted_idle_seconds,
+        persisted_maximum_seconds,
+    })
 }
 
-pub(crate) fn load(path: &Path) -> Result<DesktopSettings> {
+pub(crate) fn load_with_persistence(path: &Path) -> Result<LoadedSettings> {
     for candidate in [path.to_path_buf(), path.with_file_name("desktop.json")] {
         match std::fs::read(candidate) {
             Ok(contents) => return lenient(&contents),
@@ -181,17 +199,55 @@ pub(crate) fn load(path: &Path) -> Result<DesktopSettings> {
         Err(error) => return Err(error.into()),
     };
     settings.validate()?;
-    Ok(settings)
+    Ok(LoadedSettings {
+        settings,
+        persisted_idle_seconds: false,
+        persisted_maximum_seconds: false,
+    })
+}
+
+pub(crate) fn load(path: &Path) -> Result<DesktopSettings> {
+    load_with_persistence(path).map(|loaded| loaded.settings)
 }
 
 pub(crate) fn save(path: &Path, settings: &DesktopSettings) -> Result<()> {
+    save_lease(
+        path,
+        settings,
+        Some(settings.idle_seconds),
+        Some(settings.maximum_seconds),
+    )
+}
+
+pub(crate) fn save_lease(
+    path: &Path,
+    settings: &DesktopSettings,
+    idle_seconds: Option<u64>,
+    maximum_seconds: Option<u64>,
+) -> Result<()> {
     settings.validate()?;
     let parent = path
         .parent()
         .context("desktop settings path has no parent")?;
     std::fs::create_dir_all(parent)?;
+    let serde_json::Value::Object(mut stored) = serde_json::to_value(settings)? else {
+        unreachable!("settings serialize as an object");
+    };
+    for (key, value) in [
+        ("idle_seconds", idle_seconds),
+        ("maximum_seconds", maximum_seconds),
+    ] {
+        match value {
+            Some(value) => {
+                stored.insert(key.to_owned(), value.into());
+            }
+            None => {
+                stored.remove(key);
+            }
+        }
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(&serde_json::to_vec_pretty(settings)?)?;
+    file.write_all(&serde_json::to_vec_pretty(&stored)?)?;
     file.as_file().sync_all()?;
     file.persist(path)?;
     Ok(())
@@ -277,6 +333,94 @@ mod tests {
         };
         assert!(save(&path, &invalid).is_err());
         assert_eq!(load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn reports_persisted_lease_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        let loaded = load_with_persistence(&path).unwrap();
+        assert_eq!(
+            (
+                loaded.persisted_idle_seconds,
+                loaded.persisted_maximum_seconds
+            ),
+            (false, false)
+        );
+        std::fs::write(&path, r#"{"theme":"dracula"}"#).unwrap();
+        let loaded = load_with_persistence(&path).unwrap();
+        assert_eq!(loaded.settings.theme, Choice::Dracula);
+        assert_eq!(
+            (
+                loaded.persisted_idle_seconds,
+                loaded.persisted_maximum_seconds
+            ),
+            (false, false)
+        );
+        std::fs::write(&path, r#"{"idle_seconds":60}"#).unwrap();
+        let loaded = load_with_persistence(&path).unwrap();
+        assert_eq!(loaded.settings.idle_seconds, 60);
+        assert_eq!(
+            (
+                loaded.persisted_idle_seconds,
+                loaded.persisted_maximum_seconds
+            ),
+            (true, false)
+        );
+        save(&path, &DesktopSettings::default()).unwrap();
+        let loaded = load_with_persistence(&path).unwrap();
+        assert_eq!(
+            (
+                loaded.persisted_idle_seconds,
+                loaded.persisted_maximum_seconds
+            ),
+            (true, true)
+        );
+    }
+
+    #[test]
+    fn invalid_persisted_lease_fields_do_not_claim_persistence() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        std::fs::write(&path, r#"{"idle_seconds":0}"#).unwrap();
+        let loaded = load_with_persistence(&path).unwrap();
+        assert!(!loaded.persisted_idle_seconds);
+        assert!(!loaded.persisted_maximum_seconds);
+        assert_eq!(
+            loaded.settings.idle_seconds,
+            DesktopSettings::default().idle_seconds
+        );
+        std::fs::write(&path, r#"{"idle_seconds":0,"maximum_seconds":45}"#).unwrap();
+        let loaded = load_with_persistence(&path).unwrap();
+        assert!(!loaded.persisted_idle_seconds);
+        assert!(!loaded.persisted_maximum_seconds);
+    }
+
+    #[test]
+    fn save_lease_omits_absent_lease_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("preferences.json");
+        let settings = DesktopSettings {
+            theme: Choice::Dracula,
+            idle_seconds: 60,
+            maximum_seconds: 900,
+            ..DesktopSettings::default()
+        };
+        save_lease(&path, &settings, Some(60), None).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(stored["idle_seconds"], 60);
+        assert!(stored.get("maximum_seconds").is_none());
+        let loaded = load_with_persistence(&path).unwrap();
+        assert_eq!(loaded.settings.theme, Choice::Dracula);
+        assert_eq!(loaded.settings.idle_seconds, 60);
+        assert!(loaded.persisted_idle_seconds);
+        assert!(!loaded.persisted_maximum_seconds);
+        save_lease(&path, &settings, None, None).unwrap();
+        let stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(stored.get("idle_seconds").is_none());
+        assert!(stored.get("maximum_seconds").is_none());
     }
 
     #[test]

@@ -921,10 +921,15 @@ pub(super) fn launch_desktop(
     root: &Path,
     socket: Option<&Path>,
     background: bool,
-    idle_seconds: u64,
-    maximum_seconds: u64,
+    idle_seconds: Option<u64>,
+    maximum_seconds: Option<u64>,
 ) -> Result<(), CliError> {
-    if idle_seconds == 0 || maximum_seconds == 0 || idle_seconds > maximum_seconds {
+    if idle_seconds == Some(0)
+        || maximum_seconds == Some(0)
+        || idle_seconds
+            .zip(maximum_seconds)
+            .is_some_and(|(idle, maximum)| idle > maximum)
+    {
         return Err(CliError::DesktopLaunch(
             "idle and maximum lease durations must be positive, and idle must not exceed maximum"
                 .to_owned(),
@@ -933,13 +938,15 @@ pub(super) fn launch_desktop(
 
     let executable = desktop_executable()?;
     let mut command = ProcessCommand::new(&executable);
-    command
-        .arg("--root")
-        .arg(root)
-        .arg("--idle-seconds")
-        .arg(idle_seconds.to_string())
-        .arg("--maximum-seconds")
-        .arg(maximum_seconds.to_string());
+    command.arg("--root").arg(root);
+    if let Some(idle_seconds) = idle_seconds {
+        command.arg("--idle-seconds").arg(idle_seconds.to_string());
+    }
+    if let Some(maximum_seconds) = maximum_seconds {
+        command
+            .arg("--maximum-seconds")
+            .arg(maximum_seconds.to_string());
+    }
     if let Some(socket) = socket {
         command.arg("--socket").arg(socket);
     }

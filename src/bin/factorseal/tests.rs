@@ -209,8 +209,21 @@ fn desktop_launch_options_are_explicitly_configurable() {
         cli.command,
         Command::Desktop {
             background: true,
-            idle_seconds: 30,
-            maximum_seconds: 600,
+            idle_seconds: Some(30),
+            maximum_seconds: Some(600),
+        }
+    ));
+}
+
+#[test]
+fn desktop_launch_leaves_lease_to_persisted_settings_by_default() {
+    let cli = Cli::try_parse_from(["factorseal", "desktop"]).unwrap();
+    assert!(matches!(
+        cli.command,
+        Command::Desktop {
+            background: false,
+            idle_seconds: None,
+            maximum_seconds: None,
         }
     ));
 }

@@ -107,6 +107,8 @@ impl Choice {
 struct Preferences {
     settings: crate::settings::DesktopSettings,
     path: Option<PathBuf>,
+    persisted_idle_seconds: Option<u64>,
+    persisted_maximum_seconds: Option<u64>,
     system_theme: Theme,
     system_input: Hsla,
 }
@@ -141,21 +143,30 @@ fn resolve(choice: Choice, system: &Theme, system_input: Hsla) -> Result<(Theme,
 
 pub(crate) fn initialize(cx: &mut App) {
     let path = crate::settings::path();
-    let settings = path
+    let loaded = path
         .as_deref()
         .map_or_else(
-            || Ok(crate::settings::DesktopSettings::default()),
-            crate::settings::load,
+            || Ok(crate::settings::LoadedSettings::default()),
+            crate::settings::load_with_persistence,
         )
         .unwrap_or_else(|error| {
             eprintln!("could not read desktop settings: {error:#}");
-            crate::settings::DesktopSettings::default()
+            crate::settings::LoadedSettings::default()
         });
+    let settings = loaded.settings;
     #[cfg(target_family = "wasm")]
     let settings = crate::site::settings(settings);
+    let persisted_idle_seconds = loaded
+        .persisted_idle_seconds
+        .then_some(settings.idle_seconds);
+    let persisted_maximum_seconds = loaded
+        .persisted_maximum_seconds
+        .then_some(settings.maximum_seconds);
     cx.set_global(Preferences {
         settings,
         path,
+        persisted_idle_seconds,
+        persisted_maximum_seconds,
         system_theme: Theme::global(cx).clone(),
         system_input: crate::theming::input_background(cx),
     });
@@ -218,10 +229,25 @@ pub(crate) fn remember(change: impl Fn(&mut crate::settings::DesktopSettings), c
     let Some(path) = preferences.path.clone() else {
         return;
     };
-    let result = crate::settings::load(&path).and_then(|mut stored| {
-        change(&mut stored);
-        crate::settings::save(&path, &stored)
-    });
+    let lease_changed = before.idle_seconds != preferences.settings.idle_seconds
+        || before.maximum_seconds != preferences.settings.maximum_seconds;
+    let (idle_seconds, maximum_seconds) = if lease_changed {
+        (
+            Some(preferences.settings.idle_seconds),
+            Some(preferences.settings.maximum_seconds),
+        )
+    } else {
+        (
+            preferences.persisted_idle_seconds,
+            preferences.persisted_maximum_seconds,
+        )
+    };
+    let result =
+        crate::settings::save_lease(&path, &preferences.settings, idle_seconds, maximum_seconds);
+    if result.is_ok() && lease_changed {
+        preferences.persisted_idle_seconds = idle_seconds;
+        preferences.persisted_maximum_seconds = maximum_seconds;
+    }
     if let Err(error) = result {
         factorseal::diagnostics::event("desktop", "save_settings", "error");
         eprintln!("could not save settings: {error:#}");
@@ -289,8 +315,18 @@ pub(crate) fn update(settings: crate::settings::DesktopSettings, cx: &mut App) -
         &preferences.system_theme,
         preferences.system_input,
     )?;
+    let (idle_seconds, maximum_seconds) = if security_changed {
+        (Some(settings.idle_seconds), Some(settings.maximum_seconds))
+    } else {
+        (
+            preferences.persisted_idle_seconds,
+            preferences.persisted_maximum_seconds,
+        )
+    };
     match preferences.path.as_deref() {
-        Some(path) => crate::settings::save(path, &settings)?,
+        Some(path) => {
+            crate::settings::save_lease(path, &settings, idle_seconds, maximum_seconds)?;
+        }
         None if cfg!(target_family = "wasm") => settings.validate()?,
         None => anyhow::bail!("desktop configuration directory is unavailable"),
     }
@@ -302,7 +338,12 @@ pub(crate) fn update(settings: crate::settings::DesktopSettings, cx: &mut App) -
             cx,
         );
     }
-    cx.global_mut::<Preferences>().settings = settings;
+    let preferences = cx.global_mut::<Preferences>();
+    if security_changed {
+        preferences.persisted_idle_seconds = idle_seconds;
+        preferences.persisted_maximum_seconds = maximum_seconds;
+    }
+    preferences.settings = settings;
     apply_selected(cx)
 }
 
